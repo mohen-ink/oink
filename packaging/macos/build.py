@@ -78,6 +78,7 @@ def main():
     p.add_argument('--build', type=int, required=True)
     p.add_argument('--source-tree-sha256', required=True)
     p.add_argument('--signing-fingerprint', default=os.environ.get('MACOS_SIGNING_FINGERPRINT'))
+    p.add_argument('--ad-hoc', action='store_true', help='Ad-hoc sign without a Developer ID certificate or notarization')
     p.add_argument('--team', choices=[I['macos']['team_id']], default=I['macos']['team_id'])
     p.add_argument('--notary-profile', default=os.environ.get('NOTARY_PROFILE'))
     p.add_argument('--notary-timeout', type=int, default=300)
@@ -97,7 +98,9 @@ def main():
     if trust['mac']['enabled'] and not trust['mac']['public_key']:
         p.error('enabled Mac updates require the compiled Mac update public key')
     a.update_public_key = trust['mac']['public_key']
-    a.identity = select_identity(a.team, a.signing_fingerprint)
+    if a.ad_hoc and (a.signing_fingerprint or a.notary_profile):
+        p.error('--ad-hoc cannot be combined with Developer ID signing or notarization')
+    a.identity = '-' if a.ad_hoc else select_identity(a.team, a.signing_fingerprint)
     provenance = verify(a.binaries, a.source_tree_sha256, a.version, ('aarch64-apple-darwin' if a.arch == 'arm64' else 'x86_64-apple-darwin'), a.build, a.source_commit)
     if a.update_public_key:
         try:
@@ -281,7 +284,8 @@ def main():
                                                          'images': symbol_records}, indent=2) + '\n')
         record = dict(schema=1, product=I['name'], version=a.version, source_commit=a.source_commit, build=a.build, provenance='source-tree', source_tree_sha256=a.source_tree_sha256,
                       architecture=a.arch, minimum_os=I['macos_minimum'], protocol_baseline=1,
-                      signing='developer-id', notarization='see detached release record',
+                      signing='ad-hoc' if a.ad_hoc else 'developer-id',
+                      notarization='skipped (ad-hoc)' if a.ad_hoc else 'see detached release record',
                       update_policy='feed-v2' if trust['mac']['enabled'] else 'manual-only')
         # The v1 appcast ZIP below is signed with the same key for <=0.3.5 clients.
         record['sparkle'] = dict(included=False, public_key_configured=bool(a.update_public_key))
@@ -293,7 +297,10 @@ def main():
 
         with awake_for_signing():
             def sign(path, identifier, entitlements=None):
-                args = ['codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', a.identity, '--identifier', identifier]
+                args = ['codesign', '--force']
+                if not a.ad_hoc:
+                    args += ['--options', 'runtime', '--timestamp']
+                args += ['--sign', a.identity, '--identifier', identifier]
                 if entitlements:
                     args += ['--entitlements', str(entitlements)]
                 private_run(*args, path)
@@ -309,7 +316,7 @@ def main():
             sign(mac / b['crash_collector'], I['bundle_id'] + '.crash-collector')
             sign(app, I['bundle_id'], tmp / 'host.plist')
             from content import verify_app
-            record['components'] = verify_app(app, I, native_arch)
+            record['components'] = verify_app(app, I, native_arch, ad_hoc=a.ad_hoc)
             run('node', ROOT / 'build-support/check-package-licenses.mjs', app, 'macos-' + a.arch, cwd=ROOT)
             # Exercise the shipping signature, hardened runtime and embedded loader
             # before notarization. Private smoke state never contacts the user host.
@@ -338,8 +345,9 @@ def main():
             dmg = a.output / f'{stem}.dmg'
             from dmg import create
             create(app, dmg, a.tool_cache)
-            private_run('codesign', '--force', '--timestamp', '--sign', a.identity, dmg)
-            private_run('codesign', '--verify', '--strict', dmg)
+            if not a.ad_hoc:
+                private_run('codesign', '--force', '--timestamp', '--sign', a.identity, dmg)
+                private_run('codesign', '--verify', '--strict', dmg)
             dmg_notary = notarize(dmg, a.notary_profile, a.notary_keychain, a.notary_timeout)
             # v1 appcast archive: the update clients up to 0.3.5 install with Sparkle.
             archive = a.output / f'{stem}.zip'
@@ -347,7 +355,7 @@ def main():
             record['notarization'] = {'app': app_notary, 'dmg': dmg_notary}
             record['notarized'] = app_notary.get('stapled', False) and dmg_notary.get('stapled', False)
             record['team_id'] = a.team
-            record['certificate_sha1'] = a.identity
+            record['certificate_sha1'] = None if a.ad_hoc else a.identity
             record['artifacts'] = [{'name': f.name, 'size': f.stat().st_size,
                                     'sha256': hashlib.sha256(f.read_bytes()).hexdigest()} for f in [dmg, archive]]
             (a.output / 'release.json').write_text(json.dumps(record, indent=2) + '\n')

@@ -158,7 +158,15 @@ fn read_domains(sender: watch::Sender<Option<Status>>, generation: Arc<Mutex<u64
             if let Err(cause) = &status {
                 tracing::warn!(operation = "get_domains", %cause, "File Provider observation failed");
             }
-            sender.send_replace(Some(status));
+            sender.send_if_modified(|current| {
+                let next = Some(status);
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
         }
     });
     // SAFETY: documented class method, correct callback ABI. FileProvider

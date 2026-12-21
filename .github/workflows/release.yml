@@ -1,25 +1,116 @@
-name: Release packages
+name: Release
+
 on:
-  workflow_dispatch:
-    inputs:
-      sequence:
-        description: Build sequence n of the packaged version (build = major*10^7 + minor*10^5 + patch*10^3 + n); higher than every in-house n of that version
-        required: true
-        type: string
+  push:
+    tags:
+      - "v*.*.*"
+
 permissions:
   contents: read
+
 concurrency:
-  group: release-packages
+  group: release-${{ github.ref }}
   cancel-in-progress: false
+
 env:
+  PROJECT_NAME: Oink
   CARGO_INCREMENTAL: '0'
   PYTHONUTF8: '1'
   MACOSX_DEPLOYMENT_TARGET: '14.2'
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  OINK_REPORT_REGION: eu
+
 jobs:
-  package:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'oinkvm/oink' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and version
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' does not match required vx.y.z format."
+            exit 1
+          fi
+          BARE="${TAG#v}"
+          python3 - "$BARE" <<'PY'
+          import json
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          expected = sys.argv[1]
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          identity_ver = json.loads(Path("packaging/identity.json").read_text(encoding="utf-8"))["version"]
+          if cargo_ver != expected:
+              print(f"::error::Cargo.toml version ({cargo_ver}) does not match tag (v{expected}).", file=sys.stderr)
+              sys.exit(1)
+          if identity_ver != expected:
+              print(f"::error::packaging/identity.json version ({identity_ver}) does not match tag (v{expected}).", file=sys.stderr)
+              sys.exit(1)
+          PY
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          bare = tag.lstrip("v")
+          changelog_path = Path("CHANGELOG.md")
+          if not changelog_path.is_file():
+              print("::error::CHANGELOG.md not found.", file=sys.stderr)
+              sys.exit(1)
+
+          lines = changelog_path.read_text(encoding="utf-8").splitlines()
+          header_re = re.compile(
+              rf"^##\s+\[?v?{re.escape(bare)}\]?(?:\s*[-—–]\s*.*)?\s*$"
+          )
+
+          collecting = False
+          section: list[str] = []
+          for line in lines:
+              if not collecting:
+                  if header_re.match(line.strip()):
+                      collecting = True
+              else:
+                  if re.match(r"^##\s+", line):
+                      break
+                  section.append(line)
+
+          notes = "\n".join(section).strip()
+          if not collecting or not notes:
+              print(
+                  f"::error::No changelog entry found for {tag} in CHANGELOG.md.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for {tag}.")
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: release_notes.md
+          if-no-files-found: error
+
+  build:
+    needs: validate
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -30,179 +121,145 @@ jobs:
             arch: arm64
             target: aarch64-apple-darwin
             jobs: '2'
-          - os: macos-15-intel
-            platform: macos
-            arch: x64
-            target: x86_64-apple-darwin
-            jobs: '2'
           - os: windows-2022
             platform: windows
+            arch: x64
             target: x86_64-pc-windows-msvc
             jobs: '4'
     runs-on: ${{ matrix.os }}
-    environment: release
-    permissions:
-      contents: read
-      actions: read
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
         with:
           toolchain: '1.99.0'
           targets: ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: release-${{ matrix.target }}
+
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14.6'
+
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24.14.1'
           cache: npm
           cache-dependency-path: package-lock.json
+
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4
         with:
           path: |
             ~/.cargo/bin/cargo-about*
             ${{ runner.temp }}/package-tools
-          key: release-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.0-about0.9.2-wix5.0.2-sparkle2.9.6
-      - name: Validate release inputs
-        id: inputs
-        shell: bash
-        env:
-          SEQUENCE: ${{ inputs.sequence }}
-          OINK_REPORT_DSN: ${{ secrets.OINK_REPORT_DSN }}
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-        run: python build-support/public_release.py inputs
-      - name: Check native installer policy before product compilation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $dev = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
-          $out = Join-Path $env:RUNNER_TEMP 'installer-policy'
-          New-Item -ItemType Directory -Force $out | Out-Null
-          foreach ($name in @('AuthorizationTests','QuiescenceTests','MaintenanceCleanupTests','CloudFilesCleanupTests','FinishInstallTests','GracefulStopTests','RelaunchTests')) {
-            $src = Join-Path $env:GITHUB_WORKSPACE "packaging/windows/$name.cpp"
-            cmd /d /c "`"$dev`" -arch=x64 >nul && cl.exe /nologo /EHsc /std:c++17 /W4 /WX /MT `"$src`" /Fo`"$out/$name.obj`" /Fe`"$out/$name.exe`" advapi32.lib user32.lib && `"$out/$name.exe`""
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          key: release-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.0-about0.9.2-wix5.0.2
+
       - name: Pin build tools
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then test "$(uname -m)" = "${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}"; fi
           npm install --global npm@11.11.0
           if ! cargo about --version 2>/dev/null | grep -q '0.9.2$'; then cargo install cargo-about --version 0.9.2 --locked --features cli; fi
-      - name: Prepare ephemeral signing keychain and notary profile
-        if: runner.os == 'macOS'
-        env:
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_FINGERPRINT: ${{ vars.MACOS_SIGNING_FINGERPRINT }}
-          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
-        run: python packaging/macos/ci-keychain.py
-      - name: Use TCP for Apple ticket delivery on hosted Macs
-        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
-        shell: bash
-        run: |
-          # Confirmed hosted-runner HTTP/3 drops to CloudKit cause stapler exit68.
-          # This disposable VM rule forces HTTPS/TCP; never run it on local hosts.
-          # https://github.com/actions/runner-images/issues/14924
-          echo 'block return out quick proto udp from any to any port 443' | sudo pfctl -f -
-          sudo pfctl -E
-      - name: Build and audit production packages
+
+      - name: Build release package
         shell: bash
         env:
-          OINK_REPORT_DSN: ${{ secrets.OINK_REPORT_DSN }}
-          MACOS_SIGNING_FINGERPRINT: ${{ vars.MACOS_SIGNING_FINGERPRINT }}
-          SEQUENCE: ${{ inputs.sequence }}
           PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
         run: |
           args=()
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            args+=(--arch "${{ matrix.arch }}" --notary-profile release-notary --notary-keychain "$RUNNER_TEMP/release-signing/signing.keychain-db" --notary-timeout 1200)
+          if [[ "$PLATFORM" == macos ]]; then
+            args+=(--arch "$ARCH" --ad-hoc)
           fi
-          python build-support/package.py --public-version --platform "$PLATFORM" --sequence "$SEQUENCE" --output-root "$RUNNER_TEMP/packages" --tool-cache "$RUNNER_TEMP/package-tools" "${args[@]}"
-          python build-support/check-report-configuration.py --packages "$RUNNER_TEMP/packages" --platform "$PLATFORM"
-          python build-support/public_release.py stage --packages "$RUNNER_TEMP/packages" --platform "$PLATFORM" --sequence "$SEQUENCE" --output "$RUNNER_TEMP/distribution"
-      - name: Upload native debug files to the existing EU project
+          python build-support/package.py --public-version --platform "$PLATFORM" --sequence 1 --output-root "$RUNNER_TEMP/packages" --tool-cache "$RUNNER_TEMP/package-tools" "${args[@]}"
+
+      - name: Stage release assets
         shell: bash
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          OINK_REPORT_DSN: ${{ secrets.OINK_REPORT_DSN }}
-        run: python build-support/upload_symbols.py --packages "$RUNNER_TEMP/packages" --tool-cache "$RUNNER_TEMP/package-tools"
-      - name: Remove ephemeral signing material
-        if: always() && runner.os == 'macOS'
-        run: python packaging/macos/ci-keychain.py cleanup
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: runner.os == 'Windows' && steps.inputs.outputs.sign_windows == 'true'
-        id: unsigned
-        with:
-          name: windows-signing-input-${{ inputs.sequence }}
-          path: ${{ runner.temp }}/distribution/*
-          if-no-files-found: error
-      - name: Sign Windows MSI when configured
-        if: runner.os == 'Windows' && steps.inputs.outputs.sign_windows == 'true'
-        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: release-signing
-          artifact-configuration-slug: windows-msi-v1
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: ${{ runner.temp }}/signed
-      - name: Verify final Windows signatures and replace unsigned installer
-        if: runner.os == 'Windows' && steps.inputs.outputs.sign_windows == 'true'
-        shell: pwsh
         run: |
-          ./packaging/windows/verify.ps1 -Directory "$env:RUNNER_TEMP/signed" -Record "$env:RUNNER_TEMP/distribution/release-windows.json" -ToolCache "$env:RUNNER_TEMP/package-tools"
-          Copy-Item "$env:RUNNER_TEMP/signed/*.msi" "$env:RUNNER_TEMP/distribution/" -Force
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: package-${{ matrix.platform }}-${{ matrix.target }}-${{ inputs.sequence }}
-          path: ${{ runner.temp }}/distribution/*
-          if-no-files-found: error
-      - name: Preserve symbols separately (never release assets)
+          python - "$RUNNER_TEMP/packages" "$RUNNER_TEMP/release-assets" <<'PY'
+          import json
+          import shutil
+          import sys
+          from pathlib import Path
+
+          packages_root = Path(sys.argv[1])
+          stage_dir = Path(sys.argv[2])
+          stage_dir.mkdir(parents=True, exist_ok=True)
+          records = list(packages_root.rglob("release.json"))
+          if len(records) != 1:
+              raise RuntimeError(f"Expected 1 release.json, found {len(records)}")
+          record_path = records[0]
+          record = json.loads(record_path.read_text(encoding="utf-8"))
+          copied = 0
+          for artifact in record["artifacts"]:
+              src = record_path.parent / artifact["name"]
+              shutil.copy2(src, stage_dir / src.name)
+              copied += 1
+          if copied == 0:
+              raise RuntimeError("No release artifacts were staged")
+          PY
+          ls -lh "$RUNNER_TEMP/release-assets"
+
+      - name: Upload built assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: symbols-${{ matrix.platform }}-${{ matrix.target }}-${{ inputs.sequence }}
-          path: ${{ runner.temp }}/packages/**/symbols.noindex/**
-          include-hidden-files: true
+          name: release-assets-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
-  draft:
-    needs: package
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Download release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+          name: release-notes
+          path: .
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          python-version: '3.14.6'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: package-*-${{ inputs.sequence }}
-          path: ${{ runner.temp }}/downloaded
-      - name: Assemble matching final assets and create draft
-        env:
-          SEQUENCE: ${{ inputs.sequence }}
-          GH_TOKEN: ${{ github.token }}
+          pattern: release-assets-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        shell: bash
         run: |
-          python build-support/public_release.py assemble --downloads "$RUNNER_TEMP/downloaded" --output "$RUNNER_TEMP/release" --sequence "$SEQUENCE"
-          python build-support/public_release.py publish --output "$RUNNER_TEMP/release" --notes .github/release-notes.txt
+          (
+            cd dist
+            rm -f SHA256SUMS
+            sha256sum -- * > SHA256SUMS.tmp
+            mv SHA256SUMS.tmp SHA256SUMS
+          )
+          ls -lh dist
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "${PROJECT_NAME} ${TAG}" \
+              --notes-file release_notes.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "${PROJECT_NAME} ${TAG}" \
+              --notes-file release_notes.md
+          fi

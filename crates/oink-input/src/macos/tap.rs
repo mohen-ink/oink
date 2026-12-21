@@ -139,6 +139,7 @@ pub(crate) struct Shared {
     /// 从不在持有时调用 WindowServer。
     warp_fix: Mutex<WarpDeltaFix>,
     ordinary_buttons: Mutex<crate::ordinary_motion::ButtonGate>,
+    drag_fallback: Mutex<crate::ordinary_motion::DragDeltaFallback>,
     pointer_transition: Mutex<crate::pointer_transition::Tracker>,
     /// 上一次安排冻结核对的时刻（`now_event_ns`）：回调据此限制核对的频率。
     freeze_check_ns: AtomicU64,
@@ -316,6 +317,7 @@ impl Tap {
             cursor_lock: Mutex::new(()),
             warp_fix: Mutex::new(WarpDeltaFix::new()),
             ordinary_buttons: Mutex::new(crate::ordinary_motion::ButtonGate::default()),
+            drag_fallback: Mutex::new(crate::ordinary_motion::DragDeltaFallback::default()),
             pointer_transition: Mutex::new(crate::pointer_transition::Tracker::default()),
             freeze_check_ns: AtomicU64::new(0),
             caps_guard: LocalGuard::new(),
@@ -2185,7 +2187,31 @@ unsafe extern "C-unwind" fn callback(
             // 只记录，不改变行为：回到本机后事件位置没有从进入点出发。
             tracing::warn!(?entry, loc = ?*at, ?raw, ts, "回到本机后光标没有从进入点出发");
         }
-        (*dx, *dy) = decision.routed;
+        let mut routed = decision.routed;
+        if physical && hardware {
+            let unaccel = (
+                CGEvent::double_value_field(Some(ev), CGEventField::EventUnacceleratedPointerMovementX),
+                CGEvent::double_value_field(Some(ev), CGEventField::EventUnacceleratedPointerMovementY),
+            );
+            let mut fallback = s.drag_fallback.lock().unwrap_or_else(|e| e.into_inner());
+            if decision.reason == crate::ordinary_motion::Reason::Accelerated {
+                fallback.observe_accelerated(decision.routed, unaccel);
+            } else if is_drag(ty) {
+                if remote {
+                    let (resolved, activated) = fallback.resolve_remote_drag(decision.routed, unaccel);
+                    if activated {
+                        tracing::warn!(
+                            scale = fallback.scale(),
+                            "macOS drag CGEvent deltas stuck at zero; falling back to unaccelerated pointer movement"
+                        );
+                    }
+                    routed = resolved;
+                } else {
+                    fallback.observe_drag_delta(decision.routed);
+                }
+            }
+        }
+        (*dx, *dy) = routed;
     }
     if (remote || s.drag_anchor.lock().unwrap_or_else(|e| e.into_inner()).is_some())
         && let Some(e) = &mut t.event
@@ -2569,10 +2595,11 @@ fn track_keys(captured: &CapturedEvent, disp: Option<u16>) {
 }
 
 fn is_motion(ty: CGEventType) -> bool {
-    ty == CGEventType::MouseMoved
-        || ty == CGEventType::LeftMouseDragged
-        || ty == CGEventType::RightMouseDragged
-        || ty == CGEventType::OtherMouseDragged
+    ty == CGEventType::MouseMoved || is_drag(ty)
+}
+
+fn is_drag(ty: CGEventType) -> bool {
+    ty == CGEventType::LeftMouseDragged || ty == CGEventType::RightMouseDragged || ty == CGEventType::OtherMouseDragged
 }
 
 fn is_mouse_button(ty: CGEventType) -> bool {
@@ -3302,6 +3329,7 @@ mod tests {
             cursor_lock: Mutex::new(()),
             warp_fix: Mutex::new(WarpDeltaFix::new()),
             ordinary_buttons: Mutex::new(crate::ordinary_motion::ButtonGate::default()),
+            drag_fallback: Mutex::new(crate::ordinary_motion::DragDeltaFallback::default()),
             pointer_transition: Mutex::new(crate::pointer_transition::Tracker::default()),
             freeze_check_ns: AtomicU64::new(0),
             caps_guard: LocalGuard::new(),
@@ -4198,6 +4226,7 @@ mod owned_contact_capture_tests {
             cursor_lock: Mutex::new(()),
             warp_fix: Mutex::new(WarpDeltaFix::new()),
             ordinary_buttons: Mutex::new(crate::ordinary_motion::ButtonGate::default()),
+            drag_fallback: Mutex::new(crate::ordinary_motion::DragDeltaFallback::default()),
             pointer_transition: Mutex::new(crate::pointer_transition::Tracker::default()),
             freeze_check_ns: AtomicU64::new(0),
             caps_guard: LocalGuard::new(),

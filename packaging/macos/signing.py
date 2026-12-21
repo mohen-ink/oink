@@ -52,8 +52,10 @@ def select_identity(team, fingerprint=None):
     return matches[0]
 
 
-def verify_signature(path, team):
+def verify_signature(path, team, ad_hoc=False):
     private_run('codesign', '--verify', '--strict', '--deep', path)
+    if ad_hoc:
+        return
     details = private_run('codesign', '-dvv', path).stderr
     if ('Authority=Developer ID Application:' not in details or f'TeamIdentifier={team}' not in details
             or 'Timestamp=' not in details or 'runtime' not in details):

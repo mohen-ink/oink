@@ -300,3 +300,47 @@ fn attached_physical_buttons_veto_a_released_mixed_system_snapshot() {
     assert_eq!(select(HidNode { buttons: None, ..p }, [c]), Err(Reason::ButtonsUnknown));
     assert_eq!(select(p, [HidNode { buttons: None, ..c }]), Err(Reason::ButtonsUnknown));
 }
+
+#[test]
+fn drag_delta_fallback_ignores_healthy_slow_drags_and_separate_clicks() {
+    let mut fb = DragDeltaFallback::default();
+    // Healthy slow drag: 3 subpixel zero frames followed by a 1px integer tick.
+    for _ in 0..3 {
+        assert_eq!(fb.resolve_remote_drag((0., 0.), (1., 0.)), ((0., 0.), false));
+    }
+    assert_eq!(fb.resolve_remote_drag((1., 0.), (1., 0.)), ((1., 0.), false));
+    // Separate clicks with small hand jitter reset on ordinary motion between them.
+    for _ in 0..10 {
+        assert_eq!(fb.resolve_remote_drag((0., 0.), (1., 0.)), ((0., 0.), false));
+        fb.observe_accelerated((0.25, 0.), (1., 0.));
+    }
+    // Still healthy, so the next single zero drag frame must not trigger fallback.
+    assert_eq!(fb.resolve_remote_drag((0., 0.), (1., 0.)), ((0., 0.), false));
+}
+
+#[test]
+fn drag_delta_fallback_activates_on_stuck_zero_drag_and_recovers_on_real_delta() {
+    let mut fb = DragDeltaFallback::default();
+    for _ in 0..20 {
+        fb.observe_accelerated((0.5, 0.), (1., 0.));
+    }
+    // Sustained drag with CGEvent delta stuck at zero while raw HID moves.
+    let mut activated = false;
+    let mut total_x = 0.0;
+    for _ in 0..10 {
+        let ((dx, dy), now_active) = fb.resolve_remote_drag((0., 0.), (2., 0.));
+        assert_eq!(dy, 0.0);
+        total_x += dx;
+        activated |= now_active;
+    }
+    assert!(activated);
+    assert!(total_x > 5.0);
+    // Remains active on the next drag after ordinary movement (WindowServer stays stuck).
+    fb.observe_accelerated((0.5, 0.), (1., 0.));
+    let ((dx, _), now_active) = fb.resolve_remote_drag((0., 0.), (2., 0.));
+    assert!(!now_active);
+    assert!(dx > 0.5);
+    // Recovers immediately if WindowServer emits a non-zero drag delta again.
+    assert_eq!(fb.resolve_remote_drag((1., 0.), (2., 0.)), ((1., 0.), false));
+    assert_eq!(fb.resolve_remote_drag((0., 0.), (1., 0.)), ((0., 0.), false));
+}

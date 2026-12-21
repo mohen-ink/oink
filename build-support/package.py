@@ -33,6 +33,7 @@ def main():
                    help='Portable source modes for an archive without a Git index')
     p.add_argument('--tool-cache', type=Path, default=Path.home() / '.cache/oink-build')
     p.add_argument('--signing-fingerprint', default=os.environ.get('MACOS_SIGNING_FINGERPRINT'), help='Optional SHA1 of an existing Developer ID certificate')
+    p.add_argument('--ad-hoc', action='store_true', help='Mac only: ad-hoc sign without Developer ID certificate or notarization')
     p.add_argument('--notary-profile', default=os.environ.get('NOTARY_PROFILE'))
     p.add_argument('--notary-keychain', type=Path)
     p.add_argument('--notary-timeout', type=int, default=300)
@@ -48,6 +49,10 @@ def main():
         p.error(str(error))
     if a.windows_update_test_feed and (a.platform != 'windows' or a.public_version):
         p.error('test update feeds require a local Windows package, never --public-version')
+    if a.ad_hoc and a.platform != 'macos':
+        p.error('--ad-hoc is only supported for macOS packages')
+    if a.ad_hoc and (a.signing_fingerprint or a.notary_profile):
+        p.error('--ad-hoc cannot be combined with Developer ID signing or notarization')
     expected = 'Darwin' if a.platform == 'macos' else 'Windows'
     if platform.system() != expected or not supported_host(a.platform):
         p.error('run on a Mac or x64 Windows build host for the selected platform')
@@ -83,7 +88,7 @@ def main():
     (output / 'build-environment.json').write_text(json.dumps({**tools, 'version': version, 'source_commit': commit}, indent=2) + '\n')
     snapshot.write_text(json.dumps({'schema': 1, 'source_tree_sha256': tree, 'files': inventory}, indent=2) + '\n')
     macos = a.platform == 'macos'
-    if macos:
+    if macos and not a.ad_hoc:
         sys.path.insert(0, str(ROOT / 'packaging/macos'))
         from signing import select_identity
         a.signing_fingerprint = select_identity('893V37X2CW', a.signing_fingerprint)
@@ -103,10 +108,13 @@ def main():
                '--binaries', str(binaries), '--output', str(output), '--update-notes-file', str(notes_file), *common]
     if macos:
         command += ['--arch', a.arch, '--tool-cache', str(a.tool_cache), '--notary-timeout', str(a.notary_timeout)]
-        for flag, value in [('--signing-fingerprint', a.signing_fingerprint),
-                            ('--notary-profile', a.notary_profile), ('--notary-keychain', a.notary_keychain)]:
-            if value:
-                command += [flag, str(value)]
+        if a.ad_hoc:
+            command += ['--ad-hoc']
+        else:
+            for flag, value in [('--signing-fingerprint', a.signing_fingerprint),
+                                ('--notary-profile', a.notary_profile), ('--notary-keychain', a.notary_keychain)]:
+                if value:
+                    command += [flag, str(value)]
     else:
         command += ['--tool-cache', str(a.tool_cache)]
         if a.run_native_tests:

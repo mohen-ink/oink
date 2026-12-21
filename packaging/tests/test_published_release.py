@@ -19,7 +19,7 @@ class PublishedFeedContract(unittest.TestCase):
     def test_release_published_event_triggers_no_workflow_or_feed_dispatch(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
         triggers = workflow.split('on:\n', 1)[1].split('permissions:\n', 1)[0]
-        self.assertEqual(re.findall(r'^  ([a-z_]+):', triggers, re.M), ['workflow_dispatch'])
+        self.assertEqual(re.findall(r'^  ([a-z_]+):', triggers, re.M), ['push'])
         self.assertNotIn('publish-updates:', workflow)
         self.assertNotIn('uses: ./.github/workflows/publish-', workflow)
         self.assertNotIn('gh workflow run', workflow)

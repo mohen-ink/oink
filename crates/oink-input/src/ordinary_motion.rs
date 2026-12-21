@@ -202,5 +202,89 @@ impl ButtonGate {
     }
 }
 
+/// Fallback for macOS WindowServer sessions where `CGEventField::MouseEventDeltaX/Y`
+/// gets stuck at `(0, 0)` on drag events while `EventUnacceleratedPointerMovementX/Y`
+/// on the same event still carries live physical movement.
+#[derive(Debug)]
+pub struct DragDeltaFallback {
+    scale: f64,
+    stuck_active: bool,
+    zero_frames: u32,
+    accum: (f64, f64),
+}
+
+impl Default for DragDeltaFallback {
+    fn default() -> Self {
+        Self {
+            scale: Self::DEFAULT_SCALE,
+            stuck_active: false,
+            zero_frames: 0,
+            accum: (0.0, 0.0),
+        }
+    }
+}
+
+impl DragDeltaFallback {
+    const DEFAULT_SCALE: f64 = 0.35;
+    const MIN_SCALE: f64 = 0.15;
+    const MAX_SCALE: f64 = 2.5;
+    const ACTIVATION_FRAMES: u32 = 6;
+    const ACTIVATION_ESTIMATED_PIXELS: f64 = 3.0;
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn observe_accelerated(&mut self, routed: (f64, f64), unaccel: (f64, f64)) {
+        // An ordinary non-drag frame ends any pending drag probe so separate tiny
+        // clicks never accumulate across drags into a false positive.
+        self.zero_frames = 0;
+        self.accum = (0.0, 0.0);
+        if !routed.0.is_finite() || !routed.1.is_finite() || !unaccel.0.is_finite() || !unaccel.1.is_finite() {
+            return;
+        }
+        let raw_mag = unaccel.0.hypot(unaccel.1);
+        let routed_mag = routed.0.hypot(routed.1);
+        if raw_mag >= 1.0 && routed_mag > 0.0 {
+            let sample = (routed_mag / raw_mag).clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+            self.scale = self.scale * 0.85 + sample * 0.15;
+        }
+    }
+
+    pub fn observe_drag_delta(&mut self, routed: (f64, f64)) {
+        if routed.0 != 0.0 || routed.1 != 0.0 {
+            self.stuck_active = false;
+            self.zero_frames = 0;
+            self.accum = (0.0, 0.0);
+        }
+    }
+
+    pub fn resolve_remote_drag(&mut self, routed: (f64, f64), unaccel: (f64, f64)) -> ((f64, f64), bool) {
+        if routed.0 != 0.0 || routed.1 != 0.0 {
+            self.observe_drag_delta(routed);
+            return (routed, false);
+        }
+        if !unaccel.0.is_finite() || !unaccel.1.is_finite() || (unaccel.0 == 0.0 && unaccel.1 == 0.0) {
+            return (routed, false);
+        }
+        if self.stuck_active {
+            return ((unaccel.0 * self.scale, unaccel.1 * self.scale), false);
+        }
+        self.zero_frames = self.zero_frames.saturating_add(1);
+        self.accum.0 += unaccel.0;
+        self.accum.1 += unaccel.1;
+        if self.zero_frames >= Self::ACTIVATION_FRAMES
+            && self.accum.0.hypot(self.accum.1) * self.scale >= Self::ACTIVATION_ESTIMATED_PIXELS
+        {
+            self.stuck_active = true;
+            let flushed = (self.accum.0 * self.scale, self.accum.1 * self.scale);
+            self.accum = (0.0, 0.0);
+            self.zero_frames = 0;
+            return (flushed, true);
+        }
+        (routed, false)
+    }
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests;

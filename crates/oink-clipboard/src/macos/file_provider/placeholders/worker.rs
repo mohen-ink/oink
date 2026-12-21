@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -12,30 +12,33 @@ static LAST_BLOCKER: Mutex<(u64, u64)> = Mutex::new((0, 1));
 /// remain until the system acknowledges namespace deletion. Active deliveries
 /// already handed to readers keep their independent normal lifetimes.
 pub fn configure_placeholder_pool(enabled: bool, background_allowed: bool) {
-    let retired = {
+    let (changed, retired) = {
         let mut pool = POOL.lock().unwrap();
+        let changed = pool.enabled != enabled || pool.background_allowed != background_allowed;
         if pool.enabled != enabled {
             SETTING_EPOCH.fetch_add(1, Ordering::AcqRel);
             ENABLED.store(enabled, Ordering::Release);
         }
-        pool.configure(enabled, background_allowed)
+        (changed, pool.configure(enabled, background_allowed))
     };
     retire(retired);
-    retry_retirements();
+    if changed {
+        retry_retirements();
+    }
     start();
 }
 /// Snapshot of available stock and background work; does not consume a parent.
 pub fn placeholder_pool_status() -> PlaceholderPoolStatus {
     let mut status = POOL.lock().unwrap().status(0);
     let jobs = RETIREMENTS.lock().unwrap();
-    status.cleanup_pending = (jobs.queued.len() + jobs.failed.difference(&jobs.queued).count()) as u32;
+    status.cleanup_pending = jobs.cleanup_pending();
     status
 }
 pub fn placeholder_status() -> PlaceholderTiming {
     let mut timing = PlaceholderTiming::default();
     POOL.lock().unwrap().observe(&mut timing);
     let jobs = RETIREMENTS.lock().unwrap();
-    timing.cleanup_pending = (jobs.queued.len() + jobs.failed.difference(&jobs.queued).count()) as u32;
+    timing.cleanup_pending = jobs.cleanup_pending();
     timing
 }
 
@@ -306,12 +309,47 @@ fn prepare(generation: u64) -> bool {
     again
 }
 
+const RETIRE_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const RETIRE_MAX_BACKOFF: Duration = Duration::from_secs(300);
+const RETIRE_MAX_ATTEMPTS: u32 = 8;
+
+struct FailedRetirement {
+    attempts: u32,
+    next_retry: Instant,
+}
+
 #[derive(Default)]
 struct Retirements {
     worker: bool,
     pending: VecDeque<String>,
     queued: HashSet<String>,
-    failed: HashSet<String>,
+    failed: HashMap<String, FailedRetirement>,
+}
+impl Retirements {
+    fn cleanup_pending(&self) -> u32 {
+        (self.queued.len() + self.failed.keys().filter(|k| !self.queued.contains(*k)).count()) as u32
+    }
+    fn record_failure(&mut self, key: String, now: Instant) {
+        let attempts = self.failed.get(&key).map_or(0, |f| f.attempts).saturating_add(1);
+        let shift = attempts.saturating_sub(1).min(8);
+        let backoff = RETIRE_INITIAL_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(RETIRE_MAX_BACKOFF);
+        self.failed.insert(
+            key,
+            FailedRetirement {
+                attempts,
+                next_retry: now + backoff,
+            },
+        );
+    }
+    fn due_retries(&self, now: Instant) -> Vec<String> {
+        self.failed
+            .iter()
+            .filter(|(_, f)| f.attempts < RETIRE_MAX_ATTEMPTS && now >= f.next_retry)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
 }
 static RETIREMENTS: std::sync::LazyLock<Mutex<Retirements>> = std::sync::LazyLock::new(Mutex::default);
 pub(crate) fn retire(keys: Vec<String>) {
@@ -343,7 +381,7 @@ pub(crate) fn retire(keys: Vec<String>) {
             let mut jobs = RETIREMENTS.lock().unwrap();
             jobs.queued.remove(&key);
             if result.is_err() {
-                jobs.failed.insert(key);
+                jobs.record_failure(key, Instant::now());
             } else {
                 jobs.failed.remove(&key);
             }
@@ -384,7 +422,7 @@ fn retire_one(key: &str) -> Result<(), ClipboardError> {
     crate::store::sync_directory(root).map_err(error)
 }
 pub(crate) fn retry_retirements() {
-    let keys = RETIREMENTS.lock().unwrap().failed.iter().cloned().collect();
+    let keys = RETIREMENTS.lock().unwrap().due_retries(Instant::now());
     retire(keys);
 }
 pub(crate) fn recover() {
@@ -459,5 +497,28 @@ mod tests {
             Err(ClipboardError::FileProvider(FileProviderReason::Cancelled))
         ));
         assert!(storage.try_lock().is_ok());
+    }
+    #[test]
+    fn failed_retirements_respect_backoff_and_attempt_cap() {
+        let mut jobs = Retirements::default();
+        let mut now = Instant::now();
+        for attempt in 1..=RETIRE_MAX_ATTEMPTS {
+            jobs.record_failure("k1".into(), now);
+            assert!(jobs.due_retries(now).is_empty());
+            let expected_wait = RETIRE_INITIAL_BACKOFF
+                .saturating_mul(1u32 << (attempt - 1).min(8))
+                .min(RETIRE_MAX_BACKOFF);
+            if attempt < RETIRE_MAX_ATTEMPTS {
+                assert!(
+                    jobs.due_retries(now + expected_wait - Duration::from_millis(1))
+                        .is_empty()
+                );
+                assert_eq!(jobs.due_retries(now + expected_wait), vec!["k1".to_owned()]);
+            } else {
+                assert!(jobs.due_retries(now + RETIRE_MAX_BACKOFF * 10).is_empty());
+            }
+            now += expected_wait;
+        }
+        assert_eq!(jobs.cleanup_pending(), 1);
     }
 }

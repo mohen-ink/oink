@@ -153,22 +153,14 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(len(workspace), len(cargo['workspace']['members']))
         self.assertTrue(all(p['version'] == version for p in workspace))
 
-    def test_workflow_contract_and_only_draft_can_write_contents(self):
-        workflow=(ROOT/'.github/workflows/release.yml').read_text()
-        self.assertEqual(workflow.count('contents: write'),1)
-        self.assertIn('  draft:\n    needs: package',workflow)
-        self.assertIn('--public-version',workflow)
-        self.assertNotIn('inputs.build',workflow)
-        self.assertEqual(workflow.count('--sequence "$SEQUENCE"'),3)
-        self.assertIn('OINK_REPORT_REGION: eu',workflow)
-        self.assertNotIn('OINK_REPORT_BUILD_MANIFEST',workflow)
-        self.assertNotIn('MACOS_SIGNING_IDENTITY',workflow)
-        self.assertNotIn('APPLE_TEAM_ID:',workflow)
-        self.assertNotIn('SPARKLE_PUBLIC_ED_KEY',workflow)
-        self.assertIn('github.event.repository.default_branch',workflow)
-        self.assertIn('steps.inputs.outputs.sign_windows',workflow)
-        self.assertIn("runner.os == 'macOS' && runner.environment == 'github-hosted'", workflow)
-        self.assertIn('proto udp from any to any port 443', workflow)
+    def test_workflow_contract_and_only_publish_can_write_contents(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        self.assertEqual(workflow.count('contents: write'), 1)
+        self.assertIn('  publish:\n    needs: [validate, build]', workflow)
+        self.assertIn('--public-version', workflow)
+        self.assertIn('tags:\n      - "v*.*.*"', workflow)
+        self.assertIn('GH_REPO: ${{ github.repository }}', workflow)
+        self.assertIn('CHANGELOG.md', workflow)
         for filename in ['ci.yml', 'release.yml']:
             self.assertIn('cargo install cargo-about --version 0.9.2 --locked --features cli',
                           (ROOT / '.github/workflows' / filename).read_text())

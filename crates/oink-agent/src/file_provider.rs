@@ -336,7 +336,7 @@ pub(crate) fn spawn(node: &Node) -> tokio::task::JoinHandle<()> {
                 let available = state.observe(phase, detail, oink_clipboard::file_provider::was_requested());
                 (available, state.status.state)
             };
-            if phase == Phase::Available {
+            if available {
                 oink_clipboard::file_provider::domain_usable();
             }
             if available && let Some(clip) = node.clipboard() {
